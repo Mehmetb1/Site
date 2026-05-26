@@ -1,0 +1,427 @@
+const express = require('express');
+const { Pool } = require('pg');
+const bcrypt = require('bcrypt');
+const crypto = require('crypto');
+const Stripe = require('stripe');
+
+const app = express();
+app.use(express.json());
+
+// 1. Veritabanı Bağlantısı (Ortam değişkeninden veya varsayılan yerel bağlantıdan okur)
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/marketplace'
+});
+
+const db = {
+  query: (text, params) => pool.query(text, params),
+};
+
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || 'mock_key');
+
+// 2. OTOMATİK VERİTABANI KURULUMU (SQL Şemalarının Tamamı)
+const initDatabase = async () => {
+  try {
+    console.log('Veritabanı şeması doğrulanıyor/kuruluyor...');
+    
+    // Uzantılar ve Enumlar
+    await db.query(`CREATE EXTENSION IF NOT EXISTS "uuid-ossp";`);
+    await db.query(`CREATE EXTENSION IF NOT EXISTS "pgcrypto";`);
+    await db.query(`CREATE EXTENSION IF NOT EXISTS "citext";`);
+    
+    await db.query(`
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'project_status') THEN
+          CREATE TYPE project_status AS ENUM ('draft', 'funded', 'active', 'pending_review', 'completed', 'disputed', 'cancelled');
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'invitation_status') THEN
+          CREATE TYPE invitation_status AS ENUM ('pending', 'accepted', 'declined', 'revoked');
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'transaction_type') THEN
+          CREATE TYPE transaction_type AS ENUM ('escrow_deposit', 'payout_freelancer', 'commission_platform', 'refund_employer');
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'transaction_status') THEN
+          CREATE TYPE transaction_status AS ENUM ('pending', 'processing', 'succeeded', 'failed', 'refunded');
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'notification_type') THEN
+          CREATE TYPE notification_type AS ENUM ('project_invitation', 'invitation_accepted', 'invitation_declined', 'project_funded', 'project_completed', 'payout_initiated', 'payout_succeeded', 'payout_failed', 'project_disputed');
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'account_status') THEN
+          CREATE TYPE account_status AS ENUM ('pending_verification', 'active', 'suspended');
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'payout_status') THEN
+          CREATE TYPE payout_status AS ENUM ('queued', 'processing', 'paid', 'failed');
+        END IF;
+      END $$;
+    `);
+
+    // Tablolar
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        email CITEXT NOT NULL UNIQUE,
+        username CITEXT NOT NULL UNIQUE CHECK (username ~ '^[a-zA-Z0-9_]{3,30}$'),
+        password_hash TEXT NOT NULL,
+        full_name TEXT,
+        avatar_url TEXT,
+        bio TEXT CHECK (char_length(bio) <= 500),
+        preferred_locale CHAR(2) NOT NULL DEFAULT 'en' CHECK (preferred_locale IN ('en', 'tr')),
+        account_status account_status NOT NULL DEFAULT 'pending_verification',
+        email_verified_at TIMESTAMPTZ,
+        stripe_account_id TEXT UNIQUE,
+        stripe_account_status TEXT DEFAULT 'not_connected',
+        stripe_onboarding_complete BOOLEAN NOT NULL DEFAULT FALSE,
+        iban_encrypted TEXT,
+        bank_name TEXT,
+        account_holder_name TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_login_at TIMESTAMPTZ
+      );
+    `);
+
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS projects (
+        id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        employer_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+        title TEXT NOT NULL CHECK (char_length(title) BETWEEN 3 AND 150),
+        description TEXT CHECK (char_length(description) <= 5000),
+        budget_amount NUMERIC(12, 2) NOT NULL CHECK (budget_amount > 0),
+        currency CHAR(3) NOT NULL DEFAULT 'USD',
+        platform_fee_amount NUMERIC(12, 2) GENERATED ALWAYS AS (ROUND(budget_amount * 0.05, 2)) STORED,
+        freelancer_pool_amount NUMERIC(12, 2) GENERATED ALWAYS AS (ROUND(budget_amount * 0.95, 2)) STORED,
+        stripe_payment_intent_id TEXT UNIQUE,
+        stripe_transfer_group TEXT UNIQUE,
+        status project_status NOT NULL DEFAULT 'draft',
+        employer_confirmed_complete BOOLEAN NOT NULL DEFAULT FALSE,
+        freelancer_confirmed_complete BOOLEAN NOT NULL DEFAULT FALSE,
+        deadline TIMESTAMPTZ,
+        funded_at TIMESTAMPTZ,
+        completed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS project_members (
+        id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+        revenue_percentage NUMERIC(5, 2) CHECK (revenue_percentage > 0 AND revenue_percentage <= 100),
+        calculated_payout_amount NUMERIC(12, 2),
+        payout_status payout_status NOT NULL DEFAULT 'queued',
+        payout_id UUID,
+        joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (project_id, user_id)
+      );
+    `);
+
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS invitations (
+        id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        inviter_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        invitee_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        status invitation_status NOT NULL DEFAULT 'pending',
+        message TEXT CHECK (char_length(message) <= 500),
+        responded_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (project_id, invitee_id)
+      );
+    `);
+
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS escrow_transactions (
+        id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+        from_user_id UUID REFERENCES users(id),
+        to_user_id UUID REFERENCES users(id),
+        transaction_type transaction_type NOT NULL,
+        status transaction_status NOT NULL DEFAULT 'pending',
+        amount NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
+        currency CHAR(3) NOT NULL DEFAULT 'USD',
+        stripe_payment_intent_id TEXT,
+        stripe_transfer_id TEXT,
+        stripe_charge_id TEXT,
+        stripe_refund_id TEXT,
+        stripe_raw_event JSONB,
+        failure_reason TEXT,
+        processed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS payouts (
+        id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+        project_member_id UUID NOT NULL REFERENCES project_members(id) ON DELETE RESTRICT,
+        recipient_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+        stripe_account_id TEXT NOT NULL,
+        amount NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
+        currency CHAR(3) NOT NULL DEFAULT 'USD',
+        stripe_transfer_id TEXT UNIQUE,
+        stripe_payout_id TEXT,
+        status payout_status NOT NULL DEFAULT 'queued',
+        failure_reason TEXT,
+        initiated_at TIMESTAMPTZ,
+        completed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (project_id, project_member_id)
+      );
+    `);
+
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS otp_tokens (
+        id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        email CITEXT NOT NULL,
+        token_hash TEXT NOT NULL,
+        purpose TEXT NOT NULL DEFAULT 'email_verification',
+        expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '15 minutes'),
+        used_at TIMESTAMPTZ,
+        is_used BOOLEAN NOT NULL DEFAULT FALSE,
+        attempt_count INT NOT NULL DEFAULT 0,
+        max_attempts INT NOT NULL DEFAULT 5,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
+    console.log('Veritabanı yapılandırması eksiksiz ve hazır.');
+  } catch (err) {
+    console.error('Veritabanı kurulurken hata oluştu:', err.message);
+  }
+};
+
+// 3. API UÇ NOKTALARI (ENDPOINT'LER)
+
+// [Kayıt Ol] - POST /api/auth/register
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const { email, username, password, full_name, preferred_locale = 'tr' } = req.body;
+    if (!email || !username || !password) return res.status(400).json({ error: 'Eksik alanlar var.' });
+
+    const passwordHash = await bcrypt.hash(password, 12);
+    const userResult = await db.query(
+      `INSERT INTO users (email, username, password_hash, full_name, preferred_locale) VALUES ($1, $2, $3, $4, $5) RETURNING id, email`,
+      [email.toLowerCase(), username.toLowerCase(), passwordHash, full_name, preferred_locale]
+    );
+    const user = userResult.rows[0];
+
+    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
+    const tokenHash = crypto.createHash('sha256').update(otpCode).digest('hex');
+
+    await db.query(`INSERT INTO otp_tokens (user_id, email, token_hash) VALUES ($1, $2, $3)`, [user.id, user.email, tokenHash]);
+    console.log(`[TEST OTP] Alıcı: ${user.email} -> Kod: ${otpCode}`);
+
+    return res.status(201).json({ message: 'Kayıt başarılı. OTP gönderildi.', userId: user.id });
+  } catch (error) {
+    if (error.code === '23505') return res.status(409).json({ error: 'E-posta veya kullanıcı adı kullanımda.' });
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// [OTP Doğrula] - POST /api/auth/verify
+app.post('/api/auth/verify', async (req, res) => {
+  try {
+    const { email, otp } = req.body;
+    const incomingHash = crypto.createHash('sha256').update(otp.trim()).digest('hex');
+    const tokenResult = await db.query(`SELECT * FROM otp_tokens WHERE email = $1 AND is_used = FALSE ORDER BY created_at DESC LIMIT 1`, [email.toLowerCase()]);
+    
+    if (tokenResult.rows.length === 0) return res.status(404).json({ error: 'Kod bulunamadı.' });
+    const tokenRow = tokenResult.rows[0];
+    if (tokenRow.token_hash !== incomingHash) return res.status(400).json({ error: 'Hatalı kod.' });
+
+    await db.query('BEGIN');
+    await db.query(`UPDATE otp_tokens SET is_used = TRUE, used_at = NOW() WHERE id = $1`, [tokenRow.id]);
+    await db.query(`UPDATE users SET account_status = 'active', email_verified_at = NOW() WHERE id = $1`, [tokenRow.user_id]);
+    await db.query('COMMIT');
+
+    return res.json({ message: 'Hesap aktifleştirildi.' });
+  } catch (error) {
+    await db.query('ROLLBACK');
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// [Proje Taslağı Açma] - POST /api/projects
+app.post('/api/projects', async (req, res) => {
+  try {
+    const { employer_id, title, description, budget_amount, currency = 'USD' } = req.body;
+    const result = await db.query(
+      `INSERT INTO projects (employer_id, title, description, budget_amount, currency) VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+      [employer_id, title, description, budget_amount, currency]
+    );
+    return res.status(201).json({ project: result.rows[0] });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// [Freelancer Davet Et] - POST /api/projects/invite
+app.post('/api/projects/invite', async (req, res) => {
+  try {
+    const { project_id, inviter_id, invitee_username, message } = req.body;
+    const uCheck = await db.query(`SELECT id FROM users WHERE username = $1`, [invitee_username.toLowerCase()]);
+    if (uCheck.rows.length === 0) return res.status(404).json({ error: 'Kullanıcı bulunamadı.' });
+
+    const inviteResult = await db.query(
+      `INSERT INTO invitations (project_id, inviter_id, invitee_id, message) VALUES ($1, $2, $3, $4) RETURNING *`,
+      [project_id, inviter_id, uCheck.rows[0].id, message]
+    );
+    return res.json({ invitation: inviteResult.rows[0] });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// [Davete Cevap Ver] - POST /api/invitations/respond
+app.post('/api/invitations/respond', async (req, res) => {
+  try {
+    const { invitation_id, user_id, action } = req.body;
+    const inviteCheck = await db.query(`SELECT * FROM invitations WHERE id = $1`, [invitation_id]);
+    if (inviteCheck.rows.length === 0 || inviteCheck.rows[0].invitee_id !== user_id) return res.status(403).json({ error: 'Yetkisiz.' });
+
+    await db.query('BEGIN');
+    await db.query(`UPDATE invitations SET status = $1, responded_at = NOW() WHERE id = $2`, [action, invitation_id]);
+    if (action === 'accepted') {
+      await db.query(`INSERT INTO project_members (project_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [inviteCheck.rows[0].project_id, user_id]);
+      await db.query(`UPDATE projects SET status = 'active' WHERE id = $1 AND status = 'funded'`, [inviteCheck.rows[0].project_id]);
+    }
+    await db.query('COMMIT');
+    return res.json({ message: 'Yanıt işlendi.' });
+  } catch (error) {
+    await db.query('ROLLBACK');
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// [Havuz Yüzdesi Belirle] - POST /api/projects/members/revenue
+app.post('/api/projects/members/revenue', async (req, res) => {
+  try {
+    const { project_id, user_id, revenue_percentage } = req.body;
+    await db.query(`UPDATE project_members SET revenue_percentage = $1 WHERE project_id = $2 AND user_id = $3`, [revenue_percentage, project_id, user_id]);
+    return res.json({ message: 'Dağıtım yüzdesi başarıyla güncellendi.' });
+  } catch (error) {
+    return res.status(500).json({ error: 'Hata (Toplam oran %100 sınırını aşmış olabilir).' });
+  }
+});
+
+// [Emanet Ödeme Oturumu] - POST /api/checkout
+app.post('/api/checkout', async (req, res) => {
+  try {
+    const { project_id, employer_id } = req.body;
+    const pRes = await db.query(`SELECT * FROM projects WHERE id = $1 AND employer_id = $2`, [project_id, employer_id]);
+    const project = pRes.rows[0];
+    const tGroup = `group_${project.id}`;
+
+    const paymentIntent = await stripe.paymentIntents.create({
+      amount: Math.round(Number(project.budget_amount) * 100),
+      currency: project.currency.toLowerCase(),
+      transfer_group: tGroup,
+      metadata: { project_id: project.id }
+    });
+
+    await db.query('BEGIN');
+    await db.query(`UPDATE projects SET stripe_payment_intent_id = $1, stripe_transfer_group = $2 WHERE id = $3`, [paymentIntent.id, tGroup, project.id]);
+    await db.query(`INSERT INTO escrow_transactions (project_id, from_user_id, transaction_type, status, amount, currency, stripe_payment_intent_id) VALUES ($1, $2, 'escrow_deposit', 'pending', $3, $4, $5)`, [project.id, employer_id, project.budget_amount, project.currency, paymentIntent.id]);
+    await db.query('COMMIT');
+
+    return res.json({ clientSecret: paymentIntent.client_secret });
+  } catch (error) {
+    await db.query('ROLLBACK');
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// [Stripe Webhook Alıcısı] - POST /api/webhooks/stripe
+app.post('/api/webhooks/stripe', async (req, res) => {
+  try {
+    const event = req.body;
+    if (event.type === 'payment_intent.succeeded') {
+      const pi = event.data.object;
+      await db.query('BEGIN');
+      const pUpdate = await db.query(`UPDATE projects SET status = 'funded', funded_at = NOW() WHERE stripe_payment_intent_id = $1 AND status = 'draft' RETURNING id`, [pi.id]);
+      if (pUpdate.rows.length > 0) {
+        await db.query(`UPDATE escrow_transactions SET status = 'succeeded', processed_at = NOW() WHERE stripe_payment_intent_id = $1`, [pi.id]);
+      }
+      await db.query('COMMIT');
+    }
+    return res.json({ received: true });
+  } catch (error) {
+    await db.query('ROLLBACK');
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// [İşi İncelemeye Gönder] - POST /api/projects/submit-review
+app.post('/api/projects/submit-review', async (req, res) => {
+  try {
+    const { project_id } = req.body;
+    await db.query(`UPDATE projects SET status = 'pending_review' WHERE id = $1`, [project_id]);
+    return res.json({ message: 'İş incelemeye gönderildi.' });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// [Çift Taraflı Handshake Onayı] - POST /api/projects/confirm-complete
+app.post('/api/projects/confirm-complete', async (req, res) => {
+  try {
+    const { project_id, role } = req.body;
+    let q = role === 'employer' ? `UPDATE projects SET employer_confirmed_complete = TRUE WHERE id = $1 RETURNING *` : `UPDATE projects SET freelancer_confirmed_complete = TRUE WHERE id = $1 RETURNING *`;
+    
+    await db.query('BEGIN');
+    const resComplete = await db.query(q, [project_id]);
+    const proj = resComplete.rows[0];
+
+    if (proj.employer_confirmed_complete && proj.freelancer_confirmed_complete) {
+      await db.query(`UPDATE projects SET status = 'completed', completed_at = NOW() WHERE id = $1`, [project_id]);
+      await db.query(
+        `UPDATE project_members 
+         SET calculated_payout_amount = ROUND((projects.freelancer_pool_amount * (project_members.revenue_percentage / 100)), 2), payout_status = 'queued' 
+         FROM projects WHERE project_members.project_id = projects.id AND project_members.project_id = $1`, 
+        [project_id]
+      );
+    }
+    await db.query('COMMIT');
+    return res.json({ message: 'Onay işlendi.' });
+  } catch (error) {
+    await db.query('ROLLBACK');
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// [Hakediş Dağıtımı ve Ödeme Kuyruğu Çözücü] - POST /api/projects/payout
+app.post('/api/projects/payout', async (req, res) => {
+  try {
+    const { project_id } = req.body;
+    const members = await db.query(`SELECT pm.*, u.stripe_account_id FROM project_members pm JOIN users u ON pm.user_id = u.id WHERE pm.project_id = $1 AND pm.payout_status = 'queued'`, [project_id]);
+    
+    for (const m of members.rows) {
+      await db.query('BEGIN');
+      const transfer = await stripe.transfers.create({
+        amount: Math.round(Number(m.calculated_payout_amount) * 100),
+        currency: 'usd',
+        destination: m.stripe_account_id
+      });
+      await db.query(`UPDATE project_members SET payout_status = 'paid' WHERE id = $1`, [m.id]);
+      await db.query(`INSERT INTO escrow_transactions (project_id, to_user_id, transaction_type, status, amount, currency, stripe_transfer_id) VALUES ($1, $2, 'payout_freelancer', 'succeeded', $3, 'USD', $4)`, [project_id, m.user_id, m.calculated_payout_amount, transfer.id]);
+      await db.query('COMMIT');
+    }
+    return res.json({ message: 'Tüm hak sahiplerine transferler tamamlandı.' });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// 4. SUNUCU BAŞLATMA DÖNGÜSÜ
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, async () => {
+  console.log(`Sunucu aktif: http://localhost:${PORT}`);
+  await initDatabase();
+});
